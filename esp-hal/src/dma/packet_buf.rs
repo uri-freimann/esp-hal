@@ -1,23 +1,26 @@
 //! Zero-copy pool of variable-size packets; the DMA is never restarted.
 //!
 //! All chunks that are not part of a packet are queued for the DMA. A packet is the chain of
-//! chunks up to the one with `suc_eof`. [`DmaRxPacketBufView::collect`] cuts complete packets
-//! off the head of the queue; dropping a [`Packet`] appends its chunks to the tail.
+//! chunks up to the one with `suc_eof`. The RX EOF interrupt cuts complete packets off the
+//! head of the queue; dropping a [`Packet`] appends its chunks to the tail.
 
 use core::{
+    future::poll_fn,
     marker::PhantomData,
     ptr::{addr_of, addr_of_mut, null_mut},
     sync::atomic::{Ordering, fence},
+    task::Poll,
 };
 
 use esp_sync::NonReentrantMutex;
 
 use super::*;
+use crate::{asynch::AtomicWaker, rtc_cntl::WakeLock};
 
 const ALIGN: usize = 64;
 const MAX_CHUNK: usize = 4096 - ALIGN;
 
-/// The queue ran out before the packet ended. Stop the transfer and start it again.
+/// Reception stopped: the queue ran out, or the DMA failed. Start the transfer again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct Overrun;
@@ -33,6 +36,9 @@ struct Core {
     ready: usize,
     largest: usize,
     min_reserve: usize,
+    /// Keep only the latest ready packet.
+    latest: bool,
+    overrun: bool,
     dropped: u32,
 }
 
@@ -50,6 +56,8 @@ impl Core {
             ready: 0,
             largest: 0,
             min_reserve: 0,
+            latest: false,
+            overrun: false,
             dropped: 0,
         }
     }
@@ -104,6 +112,15 @@ impl Core {
         Some((first, chunks, bytes))
     }
 
+    unsafe fn discard_oldest(&mut self) -> bool {
+        let Some((first, chunks, _)) = (unsafe { self.pop_ready() }) else {
+            return false;
+        };
+        unsafe { self.release(first, chunks) };
+        self.dropped = self.dropped.wrapping_add(1);
+        true
+    }
+
     unsafe fn collect(&mut self) -> Result<(), Overrun> {
         loop {
             let mut d = self.head;
@@ -131,6 +148,10 @@ impl Core {
                 continue;
             }
 
+            if self.latest {
+                unsafe { self.discard_oldest() };
+            }
+
             if self.ready == 0 {
                 self.ready_first = first;
             } else {
@@ -142,17 +163,16 @@ impl Core {
             self.largest = self.largest.max(chunks);
             let reserve = (self.largest + self.largest.div_ceil(4)).max(self.min_reserve);
             while self.armed < reserve {
-                let Some((old, n, _)) = (unsafe { self.pop_ready() }) else {
+                if !unsafe { self.discard_oldest() } {
                     break;
-                };
-                unsafe { self.release(old, n) };
-                self.dropped = self.dropped.wrapping_add(1);
+                }
             }
         }
     }
 
     /// Prepares the armed list for a (re)start. Ready and taken packets stay valid.
     unsafe fn arm(&mut self) -> *mut DmaDescriptor {
+        self.overrun = false;
         let mut d = self.head;
         loop {
             unsafe { (*d).reset_for_rx() };
@@ -168,12 +188,29 @@ impl Core {
 }
 
 /// Bookkeeping of a [`DmaRxPacketBuf`], provided by the caller.
-pub struct DmaRxPacketBufState(NonReentrantMutex<Core>);
+pub struct DmaRxPacketBufState {
+    core: NonReentrantMutex<Core>,
+    waker: AtomicWaker,
+}
 
 impl DmaRxPacketBufState {
     /// Creates an empty state.
     pub const fn new() -> Self {
-        Self(NonReentrantMutex::new(Core::new()))
+        Self {
+            core: NonReentrantMutex::new(Core::new()),
+            waker: AtomicWaker::new(),
+        }
+    }
+
+    fn on_rx(context: *const (), failed: bool) {
+        // SAFETY: `context` comes from a `&'static Self`, see `rx_hook`.
+        let state = unsafe { &*context.cast::<Self>() };
+        state.core.with(|core| {
+            if unsafe { core.collect() }.is_err() || failed {
+                core.overrun = true;
+            }
+        });
+        state.waker.wake();
     }
 }
 
@@ -186,26 +223,27 @@ impl Default for DmaRxPacketBufState {
 /// DMA receive buffer that yields variable-size packets without copying.
 ///
 /// The source must generate EOF at each packet boundary. Reception may start in the middle
-/// of a packet. `collect` must run before the queued memory fills up.
+/// of a packet. It needs an async driver.
 ///
 /// Memory is reserved for the next packet (the largest seen plus 25%, or `with_reserve`).
-/// Ready packets are discarded, oldest first, to keep that reserve; this includes the newest
+/// Ready packets are queued, or only the latest one is kept, see `with_latest_only`. They
+/// are discarded, oldest first, to keep that reserve; this includes the newest
 /// one if packets held by the application leave no other choice.
-pub struct DmaRxPacketBuf<'a> {
-    state: &'a DmaRxPacketBufState,
+pub struct DmaRxPacketBuf {
+    state: &'static DmaRxPacketBufState,
     chunk_size: usize,
     psram: bool,
 }
 
-impl<'a> DmaRxPacketBuf<'a> {
+impl DmaRxPacketBuf {
     /// Creates a pool of `buffer.len() / chunk_size` chunks.
     ///
     /// `buffer` and `chunk_size` must be 64-byte aligned, `chunk_size` at most 4032.
     /// One descriptor per chunk is required, in internal RAM.
     pub fn new(
-        state: &'a mut DmaRxPacketBufState,
-        descriptors: &'a mut [DmaDescriptor],
-        buffer: &'a mut [u8],
+        state: &'static mut DmaRxPacketBufState,
+        descriptors: &'static mut [DmaDescriptor],
+        buffer: &'static mut [u8],
         chunk_size: usize,
     ) -> Result<Self, DmaBufError> {
         if chunk_size == 0 || chunk_size > MAX_CHUNK || chunk_size % ALIGN != 0 {
@@ -252,8 +290,8 @@ impl<'a> DmaRxPacketBuf<'a> {
             }
         }
 
-        let state: &'a DmaRxPacketBufState = state;
-        state.0.with(|core| {
+        let state: &'static DmaRxPacketBufState = state;
+        state.core.with(|core| {
             *core = Core::new();
             core.head = base;
             core.tail = unsafe { base.add(chunks - 1) };
@@ -267,27 +305,40 @@ impl<'a> DmaRxPacketBuf<'a> {
         })
     }
 
+    /// Keeps only the latest ready packet, for consumers slower than the source.
+    pub fn with_latest_only(self) -> Self {
+        self.state.core.with(|core| core.latest = true);
+        self
+    }
+
     /// Sets the minimum memory, in bytes, kept queued for the next packet.
     pub fn with_reserve(self, bytes: usize) -> Self {
         let chunks = bytes.div_ceil(self.chunk_size);
-        self.state.0.with(|core| core.min_reserve = chunks);
+        self.state.core.with(|core| core.min_reserve = chunks);
         self
     }
 }
 
-// SAFETY: descriptors and data outlive 'a, and only complete descriptors are linked in.
-unsafe impl<'a> DmaRxBuffer for DmaRxPacketBuf<'a> {
-    type View = DmaRxPacketBufView<'a>;
+// SAFETY: descriptors and data are 'static, and only complete descriptors are linked in.
+unsafe impl DmaRxBuffer for DmaRxPacketBuf {
+    type View = DmaRxPacketBufView;
     type Final = Self;
 
     fn prepare(&mut self) -> Preparation {
         Preparation {
-            start: self.state.0.with(|core| unsafe { core.arm() }),
+            start: self.state.core.with(|core| unsafe { core.arm() }),
             accesses_psram: self.psram,
             burst_align: Some(BurstSize::Size64),
             check_owner: None,
             auto_write_back: true,
         }
+    }
+
+    fn rx_hook(&self) -> Option<RxHook> {
+        Some(RxHook {
+            call: DmaRxPacketBufState::on_rx,
+            context: core::ptr::from_ref(self.state).cast(),
+        })
     }
 
     fn into_view(self) -> Self::View {
@@ -300,18 +351,34 @@ unsafe impl<'a> DmaRxBuffer for DmaRxPacketBuf<'a> {
 }
 
 /// Access to a [`DmaRxPacketBuf`] while the transfer runs.
-pub struct DmaRxPacketBufView<'a>(DmaRxPacketBuf<'a>);
+pub struct DmaRxPacketBufView(DmaRxPacketBuf);
 
-impl<'a> DmaRxPacketBufView<'a> {
-    /// Moves all completely received packets to the ready queue. Call it after each EOF.
-    pub fn collect(&mut self) -> Result<(), Overrun> {
-        self.0.state.0.with(|core| unsafe { core.collect() })
+impl DmaRxPacketBufView {
+    /// Waits for a packet and takes it: the oldest one, or the latest one with
+    /// `with_latest_only`.
+    ///
+    /// Ready packets are returned before an [`Overrun`] is reported.
+    ///
+    /// Cancel safe.
+    pub async fn take(&mut self) -> Result<Packet, Overrun> {
+        let _wake_lock = WakeLock::new();
+        poll_fn(|cx| {
+            self.0.state.waker.register(cx.waker());
+            if let Some(packet) = self.try_take() {
+                Poll::Ready(Ok(packet))
+            } else if self.0.state.core.with(|core| core.overrun) {
+                Poll::Ready(Err(Overrun))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
     }
 
-    /// Takes the oldest ready packet.
-    pub fn take(&mut self) -> Option<Packet<'a>> {
+    /// Takes a ready packet, if there is one.
+    pub fn try_take(&mut self) -> Option<Packet> {
         let pool = &self.0;
-        let (first, chunks, len) = pool.state.0.with(|core| unsafe { core.pop_ready() })?;
+        let (first, chunks, len) = pool.state.core.with(|core| unsafe { core.pop_ready() })?;
         Some(Packet {
             state: pool.state,
             first,
@@ -321,15 +388,15 @@ impl<'a> DmaRxPacketBufView<'a> {
         })
     }
 
-    /// Number of ready packets discarded to keep the reserve.
+    /// Number of ready packets replaced by newer ones or discarded to keep the reserve.
     pub fn dropped(&self) -> u32 {
-        self.0.state.0.with(|core| core.dropped)
+        self.0.state.core.with(|core| core.dropped)
     }
 }
 
 /// A received packet. Dropping it returns its chunks to the DMA queue.
-pub struct Packet<'a> {
-    state: &'a DmaRxPacketBufState,
+pub struct Packet {
+    state: &'static DmaRxPacketBufState,
     first: *mut DmaDescriptor,
     chunks: usize,
     len: usize,
@@ -337,9 +404,9 @@ pub struct Packet<'a> {
 }
 
 // SAFETY: a packet exclusively owns its chunks.
-unsafe impl Send for Packet<'_> {}
+unsafe impl Send for Packet {}
 
-impl Packet<'_> {
+impl Packet {
     /// Length in bytes.
     pub fn len(&self) -> usize {
         self.len
@@ -361,10 +428,10 @@ impl Packet<'_> {
     }
 }
 
-impl Drop for Packet<'_> {
+impl Drop for Packet {
     fn drop(&mut self) {
         self.state
-            .0
+            .core
             .with(|core| unsafe { core.release(self.first, self.chunks) });
     }
 }

@@ -62,7 +62,9 @@ pub use self::buffers::*;
 #[cfg(dma_supports_mem2mem)]
 pub use self::m2m::*;
 use crate::{
-    Async, Blocking, DriverMode,
+    Async,
+    Blocking,
+    DriverMode,
     clock::CpuFrequencyLock,
     dma::aligned::DmaAlignedMut,
     interrupt::InterruptHandler,
@@ -76,6 +78,9 @@ mod m2m;
 
 mod packet_buf;
 pub use packet_buf::*;
+
+mod rx_hook;
+pub use rx_hook::RxHook;
 
 mod engine;
 pub use engine::*;
@@ -1208,13 +1213,27 @@ where
         buffer: &mut BUF,
     ) -> Result<(), DmaError> {
         let preparation = buffer.prepare();
-        self.do_prepare(preparation)
+        let hook = buffer.rx_hook();
+        self.do_prepare(preparation)?;
+
+        // The interrupt handler is only bound in async mode.
+        assert!(
+            hook.is_none() || self.rx_impl.is_async(),
+            "this DMA buffer needs an async driver"
+        );
+        rx_hook::set(self.rx_impl.waker(), hook);
+
+        Ok(())
     }
 
     pub(crate) fn start_transfer(&mut self) -> Result<(), DmaError> {
         self.cpu_frequency_lock
             .get_or_insert_with(CpuFrequencyLock::new);
         self.rx_impl.start();
+
+        if rx_hook::get(self.rx_impl.waker()).is_some() {
+            self.listen_in(rx_hook::interrupts());
+        }
 
         if self
             .pending_in_interrupts()
@@ -1228,6 +1247,10 @@ where
     }
 
     pub(crate) fn stop_transfer(&mut self) {
+        if rx_hook::get(self.rx_impl.waker()).is_some() {
+            self.unlisten_in(rx_hook::interrupts());
+            rx_hook::set(self.rx_impl.waker(), None);
+        }
         self.rx_impl.stop();
         self.rx_impl.reset();
         self.end_transfer();
@@ -1863,6 +1886,11 @@ pub(crate) mod asynch {
             self: core::pin::Pin<&mut Self>,
             cx: &mut core::task::Context<'_>,
         ) -> Poll<Self::Output> {
+            // The buffer's hook consumes the interrupts of this transfer.
+            if rx_hook::get(self.rx.waker()).is_some() {
+                return Poll::Ready(Err(DmaError::DescriptorError));
+            }
+
             let interrupts = self.rx.pending_in_interrupts();
             let result = if !interrupts.is_disjoint(self.failure_interrupts) {
                 Err(DmaError::DescriptorError)
@@ -1892,7 +1920,9 @@ pub(crate) mod asynch {
         CH: DmaRxChannel,
     {
         fn drop(&mut self) {
-            self.rx.unlisten_in(self.listened_interrupts());
+            if rx_hook::get(self.rx.waker()).is_none() {
+                self.rx.unlisten_in(self.listened_interrupts());
+            }
         }
     }
 
@@ -1905,6 +1935,11 @@ pub(crate) mod asynch {
 
         let pending = rx.pending_interrupts();
         let enabled = rx.is_listening();
+
+        if let Some(hook) = rx_hook::get(rx.waker()) {
+            rx_hook::run(&rx, hook, pending & enabled);
+            return;
+        }
 
         if !pending.is_disjoint(enabled) {
             rx.unlisten(EnumSet::all());

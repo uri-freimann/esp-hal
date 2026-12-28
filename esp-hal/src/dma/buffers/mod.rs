@@ -488,6 +488,15 @@ pub unsafe trait DmaRxBuffer {
     /// This operation is idempotent.
     fn prepare(&mut self) -> Preparation;
 
+    /// Returns the hook to call on each EOF, if the buffer has one.
+    ///
+    /// A buffer with a hook needs an async driver, and takes over the RX interrupts of the
+    /// transfer.
+    #[doc(hidden)]
+    fn rx_hook(&self) -> Option<super::RxHook> {
+        None
+    }
+
     /// This is called before the DMA starts using the buffer.
     fn into_view(self) -> Self::View;
 

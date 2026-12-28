@@ -816,7 +816,7 @@ mod camera_tests {
         #[repr(C, align(64))]
         pub struct Memory([u8; CHUNKS * CHUNK]);
 
-        pub fn buffer(chunks: usize) -> DmaRxPacketBuf<'static> {
+        pub fn buffer(chunks: usize) -> DmaRxPacketBuf {
             static mut STATE: DmaRxPacketBufState = DmaRxPacketBufState::new();
             static mut DESCRIPTORS: [DmaDescriptor; CHUNKS] = [DmaDescriptor::EMPTY; CHUNKS];
             static mut MEMORY: Memory = Memory([0; CHUNKS * CHUNK]);
@@ -833,7 +833,7 @@ mod camera_tests {
             }
         }
 
-        pub fn psram_buffer() -> DmaRxPacketBuf<'static> {
+        pub fn psram_buffer() -> DmaRxPacketBuf {
             static mut STATE: DmaRxPacketBufState = DmaRxPacketBufState::new();
             static mut DESCRIPTORS: [DmaDescriptor; CHUNKS] = [DmaDescriptor::EMPTY; CHUNKS];
             // SAFETY: called once per test; nothing else uses PSRAM.
@@ -874,7 +874,7 @@ mod camera_tests {
             (dpi, sent)
         }
 
-        pub fn check(packet: &Packet<'_>, seed: usize, frames: usize) {
+        pub fn check(packet: &Packet, seed: usize, frames: usize) {
             hil_test::assert_eq!(packet.len(), frames * FRAME_BYTES);
             let expected = (0..packet.len()).map(|i| (i % FRAME_BYTES + seed) as u8);
             hil_test::assert!(packet.slices().flatten().copied().eq(expected));
@@ -882,7 +882,7 @@ mod camera_tests {
     }
 
     #[cfg(esp32s3)]
-    async fn reuses_chunks(ctx: Context, buffer: esp_hal::dma::DmaRxPacketBuf<'static>) {
+    async fn reuses_chunks(ctx: Context, buffer: esp_hal::dma::DmaRxPacketBuf) {
         let (camera, mut dpi, mut sent, _, pclk) = loopback(ctx);
         let camera = camera.with_vsync(Level::High).into_async();
         let mut transfer = camera.receive(buffer).map_err(|e| e.0).unwrap();
@@ -893,9 +893,7 @@ mod camera_tests {
         for seed in 0..40 {
             let frames = [1, 3, 2][seed % 3];
             (dpi, sent) = packet::send_packet(dpi, sent, &pclk, seed, frames);
-            transfer.wait_for_dma_eof().await.unwrap();
-            transfer.collect().unwrap();
-            let packet = transfer.take().unwrap();
+            let packet = transfer.take().await.unwrap();
             packet::check(&packet, seed, frames);
             fragmented |= packet.slices().count() > 1;
             if let Some((old, seed, frames)) = held.replace((packet, seed, frames)) {
@@ -929,15 +927,30 @@ mod camera_tests {
 
         for seed in 0..14 {
             (dpi, sent) = packet::send_packet(dpi, sent, &pclk, seed, 1);
-            transfer.wait_for_dma_eof().await.unwrap();
-            transfer.collect().unwrap();
         }
         let first = transfer.dropped() as usize;
         hil_test::assert!(first > 0 && first < 14);
         for seed in first..14 {
-            packet::check(&transfer.take().unwrap(), seed, 1);
+            packet::check(&transfer.try_take().unwrap(), seed, 1);
         }
-        hil_test::assert!(transfer.take().is_none());
+        hil_test::assert!(transfer.try_take().is_none());
+    }
+
+    #[test]
+    #[cfg(esp32s3)]
+    async fn test_camera_packet_buf_latest_only(ctx: Context) {
+        let (camera, mut dpi, mut sent, _, pclk) = loopback(ctx);
+        let camera = camera.with_vsync(Level::High).into_async();
+        let buffer = packet::buffer(64).with_latest_only();
+        let mut transfer = camera.receive(buffer).map_err(|e| e.0).unwrap();
+        pulse_camera_vsync(&pclk);
+
+        for seed in 0..5 {
+            (dpi, sent) = packet::send_packet(dpi, sent, &pclk, seed, 1);
+        }
+        packet::check(&transfer.take().await.unwrap(), 4, 1);
+        hil_test::assert!(transfer.try_take().is_none());
+        hil_test::assert_eq!(transfer.dropped(), 4);
     }
 
     #[test]
@@ -949,23 +962,16 @@ mod camera_tests {
         pulse_camera_vsync(&pclk);
 
         (dpi, sent) = packet::send_packet(dpi, sent, &pclk, 1, 1);
-        transfer.wait_for_dma_eof().await.unwrap();
-        transfer.collect().unwrap();
-        let held = transfer.take().unwrap();
+        let held = transfer.take().await.unwrap();
 
         (dpi, sent) = packet::send_packet(dpi, sent, &pclk, 2, 4);
-        hil_test::assert_eq!(
-            transfer.wait_for_dma_eof().await,
-            Err(DmaError::DescriptorError)
-        );
+        hil_test::assert!(transfer.take().await.is_err());
         let (camera, buffer) = transfer.stop();
 
         let mut transfer = camera.receive(buffer).map_err(|e| e.0).unwrap();
         pulse_camera_vsync(&pclk);
         let _ = packet::send_packet(dpi, sent, &pclk, 3, 1);
-        transfer.wait_for_dma_eof().await.unwrap();
-        transfer.collect().unwrap();
-        packet::check(&transfer.take().unwrap(), 3, 1);
+        packet::check(&transfer.take().await.unwrap(), 3, 1);
         packet::check(&held, 1, 1);
     }
 }
