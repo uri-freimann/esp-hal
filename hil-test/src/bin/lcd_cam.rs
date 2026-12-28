@@ -803,6 +803,171 @@ mod camera_tests {
 
         let _ = transfer.stop();
     }
+
+    #[cfg(esp32s3)]
+    mod packet {
+        use esp_hal::dma::{DmaDescriptor, DmaRxPacketBuf, DmaRxPacketBufState, Packet};
+
+        use super::*;
+
+        const CHUNK: usize = 512;
+        const CHUNKS: usize = 64;
+
+        #[repr(C, align(64))]
+        pub struct Memory([u8; CHUNKS * CHUNK]);
+
+        pub fn buffer(chunks: usize) -> DmaRxPacketBuf<'static> {
+            static mut STATE: DmaRxPacketBufState = DmaRxPacketBufState::new();
+            static mut DESCRIPTORS: [DmaDescriptor; CHUNKS] = [DmaDescriptor::EMPTY; CHUNKS];
+            static mut MEMORY: Memory = Memory([0; CHUNKS * CHUNK]);
+            // SAFETY: called once per test.
+            unsafe {
+                let memory = &mut (*core::ptr::addr_of_mut!(MEMORY)).0;
+                DmaRxPacketBuf::new(
+                    &mut *core::ptr::addr_of_mut!(STATE),
+                    &mut *core::ptr::addr_of_mut!(DESCRIPTORS),
+                    &mut memory[..chunks * CHUNK],
+                    CHUNK,
+                )
+                .unwrap()
+            }
+        }
+
+        pub fn psram_buffer() -> DmaRxPacketBuf<'static> {
+            static mut STATE: DmaRxPacketBufState = DmaRxPacketBufState::new();
+            static mut DESCRIPTORS: [DmaDescriptor; CHUNKS] = [DmaDescriptor::EMPTY; CHUNKS];
+            // SAFETY: called once per test; nothing else uses PSRAM.
+            unsafe {
+                let psram = esp_hal::psram::Psram::new(
+                    esp_hal::peripherals::PSRAM::steal(),
+                    Default::default(),
+                );
+                let (start, size) = psram.raw_parts();
+                hil_test::assert!(size >= CHUNKS * CHUNK);
+                DmaRxPacketBuf::new(
+                    &mut *core::ptr::addr_of_mut!(STATE),
+                    &mut *core::ptr::addr_of_mut!(DESCRIPTORS),
+                    core::slice::from_raw_parts_mut(start, CHUNKS * CHUNK),
+                    CHUNK,
+                )
+                .unwrap()
+            }
+        }
+
+        pub fn send_packet(
+            mut dpi: Dpi<'static, esp_hal::Blocking>,
+            mut sent: DmaTxBuf,
+            pclk: &GpioInputSignal<'static>,
+            seed: usize,
+            frames: usize,
+        ) -> (Dpi<'static, esp_hal::Blocking>, DmaTxBuf) {
+            for (i, b) in sent.as_mut_slice().iter_mut().enumerate() {
+                *b = (i + seed) as u8;
+            }
+            for _ in 0..frames {
+                let (result, next_dpi, next_sent) =
+                    dpi.send(false, sent).map_err(|e| e.0).unwrap().wait();
+                hil_test::assert_eq!(result, Ok(()));
+                (dpi, sent) = (next_dpi, next_sent);
+            }
+            pulse_camera_vsync(pclk);
+            (dpi, sent)
+        }
+
+        pub fn check(packet: &Packet<'_>, seed: usize, frames: usize) {
+            hil_test::assert_eq!(packet.len(), frames * FRAME_BYTES);
+            let expected = (0..packet.len()).map(|i| (i % FRAME_BYTES + seed) as u8);
+            hil_test::assert!(packet.slices().flatten().copied().eq(expected));
+        }
+    }
+
+    #[cfg(esp32s3)]
+    async fn reuses_chunks(ctx: Context, buffer: esp_hal::dma::DmaRxPacketBuf<'static>) {
+        let (camera, mut dpi, mut sent, _, pclk) = loopback(ctx);
+        let camera = camera.with_vsync(Level::High).into_async();
+        let mut transfer = camera.receive(buffer).map_err(|e| e.0).unwrap();
+        pulse_camera_vsync(&pclk);
+
+        let mut held = None;
+        let mut fragmented = false;
+        for seed in 0..40 {
+            let frames = [1, 3, 2][seed % 3];
+            (dpi, sent) = packet::send_packet(dpi, sent, &pclk, seed, frames);
+            transfer.wait_for_dma_eof().await.unwrap();
+            transfer.collect().unwrap();
+            let packet = transfer.take().unwrap();
+            packet::check(&packet, seed, frames);
+            fragmented |= packet.slices().count() > 1;
+            if let Some((old, seed, frames)) = held.replace((packet, seed, frames)) {
+                // Must be intact after another packet has been received.
+                packet::check(&old, seed, frames);
+            }
+        }
+        hil_test::assert!(fragmented);
+        hil_test::assert_eq!(transfer.dropped(), 0);
+    }
+
+    #[test]
+    #[cfg(esp32s3)]
+    async fn test_camera_packet_buf_reuses_chunks(ctx: Context) {
+        reuses_chunks(ctx, packet::buffer(64)).await;
+    }
+
+    #[test]
+    #[cfg(esp32s3)]
+    async fn test_camera_packet_buf_psram(ctx: Context) {
+        reuses_chunks(ctx, packet::psram_buffer()).await;
+    }
+
+    #[test]
+    #[cfg(esp32s3)]
+    async fn test_camera_packet_buf_drops_oldest(ctx: Context) {
+        let (camera, mut dpi, mut sent, _, pclk) = loopback(ctx);
+        let camera = camera.with_vsync(Level::High).into_async();
+        let mut transfer = camera.receive(packet::buffer(64)).map_err(|e| e.0).unwrap();
+        pulse_camera_vsync(&pclk);
+
+        for seed in 0..14 {
+            (dpi, sent) = packet::send_packet(dpi, sent, &pclk, seed, 1);
+            transfer.wait_for_dma_eof().await.unwrap();
+            transfer.collect().unwrap();
+        }
+        let first = transfer.dropped() as usize;
+        hil_test::assert!(first > 0 && first < 14);
+        for seed in first..14 {
+            packet::check(&transfer.take().unwrap(), seed, 1);
+        }
+        hil_test::assert!(transfer.take().is_none());
+    }
+
+    #[test]
+    #[cfg(esp32s3)]
+    async fn test_camera_packet_buf_restart_after_overrun(ctx: Context) {
+        let (camera, mut dpi, mut sent, _, pclk) = loopback(ctx);
+        let camera = camera.with_vsync(Level::High).into_async();
+        let mut transfer = camera.receive(packet::buffer(20)).map_err(|e| e.0).unwrap();
+        pulse_camera_vsync(&pclk);
+
+        (dpi, sent) = packet::send_packet(dpi, sent, &pclk, 1, 1);
+        transfer.wait_for_dma_eof().await.unwrap();
+        transfer.collect().unwrap();
+        let held = transfer.take().unwrap();
+
+        (dpi, sent) = packet::send_packet(dpi, sent, &pclk, 2, 4);
+        hil_test::assert_eq!(
+            transfer.wait_for_dma_eof().await,
+            Err(DmaError::DescriptorError)
+        );
+        let (camera, buffer) = transfer.stop();
+
+        let mut transfer = camera.receive(buffer).map_err(|e| e.0).unwrap();
+        pulse_camera_vsync(&pclk);
+        let _ = packet::send_packet(dpi, sent, &pclk, 3, 1);
+        transfer.wait_for_dma_eof().await.unwrap();
+        transfer.collect().unwrap();
+        packet::check(&transfer.take().unwrap(), 3, 1);
+        packet::check(&held, 1, 1);
+    }
 }
 
 #[embedded_test::tests(default_timeout = 3, executor = hil_test::Executor::new())]

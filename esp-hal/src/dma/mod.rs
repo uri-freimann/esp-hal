@@ -62,9 +62,7 @@ pub use self::buffers::*;
 #[cfg(dma_supports_mem2mem)]
 pub use self::m2m::*;
 use crate::{
-    Async,
-    Blocking,
-    DriverMode,
+    Async, Blocking, DriverMode,
     clock::CpuFrequencyLock,
     dma::aligned::DmaAlignedMut,
     interrupt::InterruptHandler,
@@ -75,6 +73,9 @@ pub mod aligned;
 mod buffers;
 #[cfg(dma_supports_mem2mem)]
 mod m2m;
+
+mod packet_buf;
+pub use packet_buf::*;
 
 mod engine;
 pub use engine::*;
